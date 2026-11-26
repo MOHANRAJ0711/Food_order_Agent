@@ -14,7 +14,17 @@ class Base(DeclarativeBase):
     pass
 
 
+def normalize_db_url(url: str) -> str:
+    """Hosted databases (Neon, Render, Railway) hand out "postgres://" or "postgresql://" URLs. SQLAlchemy would
+    pick the psycopg2 driver for those, which isn't installed; this app uses psycopg 3."""
+    for prefix in ("postgres://", "postgresql://"):
+        if url.startswith(prefix):
+            return "postgresql+psycopg://" + url[len(prefix):]
+    return url
+
+
 def _make_engine(url: str):
+    url = normalize_db_url(url)
     kwargs: dict = {"pool_pre_ping": True, "future": True}
     if url.startswith("sqlite"):
         kwargs = {"connect_args": {"check_same_thread": False}}
