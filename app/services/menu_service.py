@@ -198,11 +198,26 @@ def check_availability(db: Session, food_id: int) -> dict:
         "food_name": item.food_name,
         "available": bool(item.availability),
         "preparation_time_minutes": item.preparation_time,
+        "note": "Minutes per batch. Ask estimate_time for a real delivery time.",
     }
 
 
-def get_food_details(db: Session, food_id: int) -> dict:
-    return {"ok": True, "item": menu_item_dict(get_item(db, food_id), detailed=True)}
+def get_food_details(db: Session, food_id: int, branch_id: int | None = None) -> dict:
+    item = get_item(db, food_id)
+    data = menu_item_dict(item, detailed=True)
+    data["kitchen"] = {
+        "minutes_per_batch": item.preparation_time,
+        "portions_per_batch": item.batch_size,
+        "batches_at_once": item.stations,
+        "daily_capacity": item.daily_capacity,
+        "advance_portions_per_day_of_notice": item.advance_portions_per_day,
+    }
+    if branch_id:
+        from app.services import kitchen_service  # local import: kitchen_service imports models only
+
+        today = kitchen_service.to_local(kitchen_service.current_time()).date()
+        data["kitchen"]["remaining_today"] = kitchen_service.remaining_on(db, branch_id, item, today)
+    return {"ok": True, "item": data}
 
 
 def set_availability(db: Session, food_id: int, available: bool) -> dict:
@@ -210,3 +225,40 @@ def set_availability(db: Session, food_id: int, available: bool) -> dict:
     item.availability = bool(available)
     db.commit()
     return {"ok": True, "item": menu_item_dict(item, detailed=True)}
+
+
+# Shown when there isn't enough order history yet to know what sells.
+CHEF_PICKS = ["Chicken Biryani", "Butter Chicken", "Paneer Butter Masala", "Chicken 65", "Veg Biryani",
+              "Garlic Naan", "Mango Lassi", "Gulab Jamun"]
+
+
+def recommendations(db: Session, food_type: str | None = None, category: str | None = None, limit: int = 4) -> dict:
+    """Best sellers from the last 30 days of real orders, topped up with the chef's picks.
+    Only currently available dishes are ever suggested."""
+    from datetime import datetime, timedelta, timezone
+
+    from sqlalchemy import func
+
+    from app.models import Order, OrderItem, OrderStatus
+
+    since = datetime.now(timezone.utc) - timedelta(days=30)
+    sold = dict(db.execute(
+        select(OrderItem.food_id, func.sum(OrderItem.quantity))
+        .join(Order, Order.order_id == OrderItem.order_id)
+        .where(Order.created_at >= since, Order.order_status != OrderStatus.CANCELLED)
+        .group_by(OrderItem.food_id)
+    ).all())
+    items = _all_items(db, include_unavailable=False)
+    if food_type:
+        items = [i for i in items if i.food_type == food_type.lower().replace(" ", "-")]
+    if category:
+        items = [i for i in items if category.lower() in i.category.category_name.lower()]
+    picks = {name: rank for rank, name in enumerate(CHEF_PICKS)}
+    ranked = sorted(items, key=lambda i: (-(sold.get(i.food_id) or 0), picks.get(i.food_name, 99), i.food_name))
+    chosen = ranked[:limit]
+    return {
+        "ok": True,
+        "recommendations": [{**menu_item_dict(i), "why": "popular with our customers" if sold.get(i.food_id)
+                             else "chef's pick"} for i in chosen],
+        "message": "Suggest one or two of these, naturally. Never suggest a dish that isn't in this list.",
+    }

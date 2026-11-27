@@ -51,6 +51,33 @@ def init_db() -> None:
     from app import models  # noqa: F401  (register mappers)
 
     Base.metadata.create_all(bind=engine)
+    upgrade_schema()
+
+
+def upgrade_schema() -> list[str]:
+    """`create_all` creates missing tables but never adds columns to existing ones.
+    Without a migration tool, add any model column missing from the live table
+    (all such columns are nullable). Idempotent; returns the columns it added."""
+    from sqlalchemy import inspect
+
+    inspector = inspect(engine)
+    existing_tables = set(inspector.get_table_names())
+    added: list[str] = []
+    with engine.begin() as conn:
+        for table in Base.metadata.sorted_tables:
+            if table.name not in existing_tables:
+                continue
+            live = {c["name"] for c in inspector.get_columns(table.name)}
+            for column in table.columns:
+                if column.name in live or column.primary_key:
+                    continue
+                col_type = column.type.compile(dialect=engine.dialect)
+                if_not_exists = "IF NOT EXISTS " if engine.dialect.name == "postgresql" else ""
+                conn.exec_driver_sql(
+                    f'ALTER TABLE "{table.name}" ADD COLUMN {if_not_exists}"{column.name}" {col_type}'
+                )
+                added.append(f"{table.name}.{column.name}")
+    return added
 
 
 def get_db() -> Iterator[Session]:

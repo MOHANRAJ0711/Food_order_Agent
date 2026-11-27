@@ -47,6 +47,7 @@
         Voice settings
       </button>
       <div class="status-row"><span id="statusDot" class="dot"></span><span id="statusText">Connecting…</span></div>
+      <div class="status-row" id="shopRow" hidden><span id="shopDot" class="dot"></span><span id="shopText"></span></div>
     </div>
   </aside>
   <div class="scrim" id="scrim"></div>
@@ -74,7 +75,8 @@
         <svg class="i-speak" viewBox="0 0 24 24" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="M11 5 6 9H3v6h3l5 4V5Zm4.5 3.5a5 5 0 0 1 0 7M18.4 6a8.5 8.5 0 0 1 0 12"/></svg>
       </button>
 
-      <div class="state-label" id="stateLabel" aria-live="polite">Tap to start talking</div>
+      <div class="state-label" id="stateLabel" aria-live="polite">Tap to call</div>
+      <div class="call-timer" id="callTimer" hidden>00:00</div>
 
       <div class="captions" id="captions" hidden>
         <p class="cap" id="capUser" hidden><span class="who">You</span><span class="txt"></span></p>
@@ -88,10 +90,10 @@
         <span>Order placed <strong id="orderNoteId"></strong></span>
       </div>
 
-      <button type="button" class="end-btn" id="endBtn" hidden>End conversation</button>
+      <button type="button" class="end-btn" id="endBtn" hidden>End call</button>
     </section>
 
-    <p class="disclaimer" id="hint">Just talk, pause, and I'll answer. I keep listening until you press End conversation.</p>
+    <p class="disclaimer" id="hint">Talk like a normal phone call. Say "that's all, bye" when you're done, or press End call.</p>
   </main>
 </div>
 
@@ -121,7 +123,7 @@
   <label class="field">Assistant voice
     <select id="ttsMode">
       <option value="browser">Browser voice</option>
-      <option value="gemini">Gemini voice (needs a TTS model; falls back to browser)</option>
+      <option value="gemini">Natural voice from the server (recommended)</option>
     </select>
   </label>
   <label class="field">Voice (browser)
@@ -135,10 +137,17 @@
       <option value="high">High – quiet voice or far from the mic</option>
     </select>
   </label>
+  <label class="field">Wait before replying
+    <select id="pauseSel">
+      <option value="normal">Normal – 2 seconds of silence (recommended)</option>
+      <option value="long">Long – for slow speakers or long orders</option>
+      <option value="short">Short – quick replies</option>
+    </select>
+  </label>
   <label class="field check"><input type="checkbox" id="bargeIn" checked />
     <span>Two-way talk: interrupt the assistant by speaking<small>Works on speakers with Browser recognition. With Gemini audio, use headphones.</small></span>
   </label>
-  <label class="field">Language (browser engines)
+  <label class="field">Language (what you speak, and how the assistant replies)
     <select id="langSel">
       <option value="en-IN">English (India)</option>
       <option value="en-US">English (US)</option>

@@ -46,7 +46,10 @@ class HistoryStore:
             self._data.pop(session_id, None)
 
 
-def _is_user_text(content: types.Content) -> bool:
+def _is_user_text(content) -> bool:
+    """A message the customer said: a Gemini Content or an OpenAI-style {"role": "user", ...} dict."""
+    if isinstance(content, dict):
+        return content.get("role") == "user" and bool(content.get("content"))
     return content.role == "user" and any(p.text for p in (content.parts or []))
 
 

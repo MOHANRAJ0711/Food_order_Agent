@@ -6,3 +6,6 @@ google-genai==3.6.1
 pydantic==2.14.4
 python-dotenv==1.2.4
 python-multipart==0.0.34
+tzdata==2026.6
+httpx==0.28.1
+edge-tts==7.3.1

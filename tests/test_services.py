@@ -73,7 +73,7 @@ def test_add_duplicate_update_remove(db, session):
     assert cart_service.view_cart(db, session)["is_empty"]
 
 
-@pytest.mark.parametrize("qty", [0, -1, 21, 1.5, "abc"])
+@pytest.mark.parametrize("qty", [0, -1, 3001, 1.5, "abc"])
 def test_invalid_quantities(db, session, qty):
     with pytest.raises(ValidationError):
         cart_service.add_to_cart(db, session, quantity=qty, food_id=food_id(db, "Sprite"))
@@ -123,7 +123,7 @@ def test_invalid_and_ineligible_coupon(db, session):
 def test_delivery_details_partial_and_validation(db, session):
     res = customer_service.set_delivery_details(db, session, name="Asha", phone="+91 98765-43210")
     assert res["details"]["phone"] == "9876543210"
-    assert res["missing_required_fields"] == ["address"]
+    assert res["missing_required_fields"] == ["area", "address"]
     assert session.customer_id is not None
 
     res = customer_service.set_delivery_details(db, session, address="12", landmark="Near temple")

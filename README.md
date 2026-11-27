@@ -91,8 +91,60 @@ Browsers only allow microphone access on `https://` or `http://localhost`. Click
 | `GEMINI_TTS_VOICE` | `Kore` | Prebuilt TTS voice |
 | `DATABASE_URL` | Postgres on `localhost:5433` | SQLAlchemy URL |
 | `TAX_RATE`, `DELIVERY_CHARGE`, `FREE_DELIVERY_THRESHOLD` | `0.05`, `40`, `499` | Billing rules |
-| `MAX_QUANTITY_PER_ITEM` | `20` | Cart limit |
-| `SIMULATE_ORDER_PROGRESS` | `true` | Moves the status forward over time (Confirmed → Preparing → Out for Delivery → Delivered) for demos |
+| `MAX_QUANTITY_PER_ITEM` | `3000` | Sanity cap per dish; real limits come from kitchen capacity |
+| `SIMULATE_ORDER_PROGRESS` | `true` | Moves the status forward along the kitchen schedule (Scheduled → Confirmed → Preparing → Out for Delivery → Delivered) for demos |
+| `SHOP_TIMEZONE` | `Asia/Kolkata` | Opening hours and dates are in this timezone; the database stores UTC |
+| `BRANCH_OPEN` / `BRANCH_CLOSE` | `10:00` / `23:00` | Default hours for seeded branches (each branch can be changed via the admin API) |
+| `DELIVERY_RADIUS_KM` | `50` | Delivery radius around each branch |
+| `AVG_DELIVERY_SPEED_KMPH`, `ROAD_FACTOR`, `MIN_TRAVEL_MINUTES`, `PACKING_MINUTES` | `25`, `1.3`, `10`, `5` | Travel time = straight-line km × road factor ÷ speed (at least the minimum), plus packing |
+| `SCHEDULE_RECHECK_TOLERANCE_MIN` | `10` | Re-confirm if the delivery time slipped more than this between quote and confirmation |
+| `BULK_CANCEL_CUTOFF_HOURS` | `24` | Big advance orders can't be cancelled within this many hours of delivery |
+| `MAX_ADVANCE_DAYS` | `60` | Furthest date that can be booked |
+| `ALLOW_PREBOOK_WHEN_CLOSED` | `false` | Take advance bookings while the kitchen is closed |
+
+## Salem hotel (default `SEED_PROFILE=salem`)
+
+The app runs as **one hotel in Salem** (kitchen at Five Roads). On start-up an existing database is converted in place: other kitchens are deactivated (their past orders are kept), and the Salem address data from `app/data/salem.py` is loaded:
+
+- **Salem city localities** with the owner's PIN codes (636001–636017), and **district towns** with PINs and taluks.
+- **All 385 Salem District villages** by block. The first block in the supplied list had no heading; it's Thalaivasal block, judging by its villages.
+- **Landmarks** (Periyar University, Sona College, New/Old Bus Stand, Salem Junction, Steel Plant…), each mapped to the area it stands in. Mappings marked `verified: false` should be checked by the owner.
+
+Behaviour:
+- **Every call is a new caller with an empty cart.** Past orders can be checked on any call with the **order number + the mobile number used for it**. Spoken IDs like "O R D 2 6 1 1 2 7 …" are understood. A failed lookup always gets the same neutral answer, and after 5 failures the agent offers staff help.
+- **Existing orders:** when a caller gives their mobile number, their active orders are mentioned before a new order is taken. An unfinished cart from a call that dropped (in the last 2 hours) is offered back (`restore_draft`).
+- **Address:** house/door number, street, area or locality (a landmark alone isn't enough), landmark and PIN. A village leads to "which town is it nearest to?"; the town decides delivery and travel time.
+- **PIN codes are never guessed.** A PIN is *verified* only when the owner's table maps it to the area given. Otherwise the agent reads it back and asks the caller to confirm. A mismatch is pointed out.
+- **Outside the delivery radius** (for example Attur at about 50.2 km with the default 50 km), the agent apologises and offers takeaway.
+- **Statuses:** Ready (cooked, waiting for the rider), Rejected and Payment Failed (set by staff). Rejected orders free their kitchen capacity.
+- **Staff corrections:** `GET /api/admin/localities?kind=town`, then `PATCH /api/admin/localities/{id}` with `lat`, `lng`, `pincode`, `parent` or `verified`. Town coordinates are approximate until corrected.
+- `SEED_PROFILE=demo_multi_city` restores the earlier 3-kitchen sample data (used by the test suite).
+
+## AI providers (Gemini, or open-source models via Groq / Ollama)
+
+The agent runs on **Gemini** or on any **OpenAI-compatible** API. Set `GROQ_API_KEY` and it switches to Groq's hosted open-source models (`openai/gpt-oss-120b`, falling back to `openai/gpt-oss-20b`) with **Whisper large-v3** for speech-to-text. The assistant's voice comes from Microsoft's free neural voices (`TTS_PROVIDER=edge`): Tamil "Pallavi", English-India "Neerja" and Hindi "Swara", all female, picked by the script of each reply and cached for repeated phrases. These voices are used unofficially through the Edge Read-Aloud service via `edge-tts`, so they can change or stop working, and the page then falls back to the browser's voice. Use a paid voice (Gemini or Google Cloud) for real customers.
+
+- **Lite mode** (`PROMPT_PROFILE=lite`, the default for Groq/Ollama) sends compact rules, a live menu with prices and 15 essential tools: about 1.7k tokens per request instead of 5.5k, so a conversation fits the free tier's per-minute token limit. All backend checks are unchanged.
+- **Fact-check:** every reply on these providers is checked by `app/agent/grounding.py`. A duration, clock time or amount of money (English, Tamil or Hindi) that doesn't match a value the backend produced is removed and replaced by the real one. So are invented orders or order IDs, and run-on replies that play out several imaginary turns.
+- **Number words:** Tamil/Hindi quantities in English letters ("rendu", "moonu", "do biryani") are passed to the model explicitly, so "rendu chicken biryani" is 2, not 1.
+- **Rate limits:** per-minute limits are per model, so a 429 goes straight to the fallback model. Only when all models are limited does the app wait (up to 10 s). Expect a slow reply now and then on the free tier.
+
+## Branches, delivery area and kitchen scheduling
+
+Three kitchens are seeded (`app/seed.py`): **Chennai – T. Nagar**, **Coimbatore – Gandhipuram** and **Salem – Five Roads**, plus about 15 sample areas per city with pincodes. Some areas are deliberately outside the radius for testing: Kanchipuram, Arakkonam, Ooty, Palani, Attur (50.2 km) and Dharmapuri.
+
+- **Area → branch.** The customer's area (a name, an alias or a 6-digit pincode, typed or found inside the address) is matched to a known locality. The nearest branch serves it if it's within the radius; otherwise the agent apologises and gives the distance.
+- **Cooking time.** Each dish has minutes per batch, portions per batch and parallel stations: `cook = ceil(ceil(qty / batch_size) / stations) × minutes_per_batch`. For example, 50 Chicken Biryani is 2 batches cooked together, so 25 minutes.
+- **Queue.** At most `stations × batch_size` portions of a dish can be on the stove at once. A new order starts at the first moment there's room, so a second big order waits for the first, while a small one can share the pot.
+- **ETA** = queue wait + cooking + packing + travel. The agent explains it from the tool's `explanation`.
+- **Daily capacity.** Each dish has a normal daily capacity. More than that needs notice: `notice_days = ceil(qty / advance_portions_per_day)`, so 1000 Chicken Biryani at 100 per day needs **10 days**. The customer is offered the earliest date and the most that can be made today, and can book a **scheduled** order. No single date can exceed `max_bulk_per_day`. Bulk orders are cooked by extra staff, so they don't use the normal daily capacity or block the normal stove queue.
+- **Opening hours.** Orders are taken only while the branch is open, and **only if the food reaches the customer before closing time**. Otherwise the agent declines kindly, gives the reason and when to order next, keeps the cart, and offers any dishes that could still make it in time. Holidays are set per branch in `closed_dates`.
+- **Concurrency.** Confirming an order locks the branch row (`SELECT … FOR UPDATE` on PostgreSQL), re-plans against live bookings and the clock, and asks the customer to re-confirm if the time slipped by more than 10 minutes. Cancelling frees the kitchen capacity.
+- **Takeaway.** `set_order_type` switches between home delivery and collecting from a branch. Takeaway has no delivery charge or radius check, needs only a name and phone, gives a "ready for pickup" time, and the order waits as *Ready for Pickup* until staff mark it collected.
+- **Customisation.** Each dish in the cart can carry a note ("less spicy, no onion"). It's read back, kept on the order for the kitchen, and changing it after the quote requires re-confirmation.
+- **Changing a placed order.** Until cooking starts (`ORDER_ACCEPT_MINUTES` after an ASAP order, or the planned start of a scheduled one), `edit_order` reopens the order in the cart (two-step). The old order is cancelled, which frees its kitchen slot, and the changed order is placed with a new ID.
+- **Safety nets.** Quantities above `LARGE_QUANTITY_CONFIRM` must be read back and confirmed in the next message (speech recognition turns "two" into "200"). An address without a door/flat number is flagged. Upset customers can be handed to a person (`request_human_support`, listed at `/api/admin/support-requests`). A database outage returns `503 database_unavailable` and never looks like success. The agent checks order status before re-placing after a timeout.
+- **Schema upgrades.** `init_db()` adds any new model columns to existing tables (`ALTER TABLE … ADD COLUMN`), so an existing deployment upgrades in place on the next start.
 | `ADMIN_API_KEY` | – | Enables `/api/admin/*` (sent as the `X-Admin-Key` header) |
 
 Model names change over time. If Google retires a model, set the newer name in `.env`; no code change is needed.
@@ -101,7 +153,7 @@ Coupons are defined in `app/services/billing_service.py`: `WELCOME10` (10% off u
 
 ## Gemini tools
 
-`search_menu`, `get_menu`, `check_availability`, `get_food_details`, `add_to_cart`, `update_cart`, `remove_from_cart`, `view_cart`, `clear_cart`, `calculate_bill`, `get_delivery_details`, `set_delivery_details`, `place_order`, `track_order`, `get_order_history`, `cancel_order`
+`search_menu`, `get_menu`, `check_availability`, `get_food_details`, `add_to_cart`, `update_cart`, `remove_from_cart`, `view_cart`, `clear_cart`, `calculate_bill`, `get_delivery_details`, `set_delivery_details`, `check_delivery_area`, `get_shop_status`, `estimate_time`, `schedule_delivery`, `clear_schedule`, `set_order_type`, `set_item_note`, `get_recommendations`, `edit_order`, `request_human_support`, `place_order`, `track_order`, `get_order_history`, `cancel_order`
 
 The tools never receive the customer or session identity from the model. `ToolExecutor` injects it from the server-side session.
 
@@ -134,7 +186,19 @@ The tools never receive the customer or session identity from the model. `ToolEx
 | POST | `/api/chat` `{session_id, message}` | Text conversation with the agent |
 | POST | `/api/voice/chat` (multipart: `session_id`, `audio`) | Voice in → transcript and reply |
 | POST | `/api/voice/transcribe`, `/api/voice/tts` | STT / TTS |
-| PATCH | `/api/admin/orders/{id}/status`, `/api/admin/menu/{id}/availability` | Restaurant operations |
+| GET | `/api/branches`, `/api/areas?city=`, `/api/areas/check?q=` | Kitchens (open now?), delivery areas, area check |
+| PUT | `/api/sessions/{sid}/area` `{area}` | Set the delivery area |
+| PUT | `/api/sessions/{sid}/order-type` `{order_type, branch}` | Delivery or takeaway |
+| PUT | `/api/sessions/{sid}/cart/items/{food_id}/note` `{note}` | Customise a dish |
+| POST | `/api/sessions/{sid}/orders/{order_id}/edit` `{confirm}` | Reopen a placed order for changes |
+| POST | `/api/sessions/{sid}/support` `{reason}` | Ask for a human call-back |
+| GET | `/api/menu/recommendations?food_type=&category=` | Best sellers / chef's picks |
+| GET | `/api/admin/support-requests` | Open call-back requests |
+| GET | `/api/sessions/{sid}/eta` | Delivery time for the current cart, or why it can't be done today |
+| PUT/DELETE | `/api/sessions/{sid}/schedule` `{date, time}` | Book a later delivery (advance / bulk orders) |
+| PATCH | `/api/admin/orders/{id}/status`, `/api/admin/menu/{id}/availability`, `/api/admin/menu/{id}/capacity` | Restaurant operations |
+| GET/PATCH | `/api/admin/branches[/{id}]` | Branch hours, holidays, radius, active |
+| GET | `/api/admin/kitchen/{branch_id}?on=YYYY-MM-DD` | Kitchen bookings and remaining capacity per dish |
 
 Import `postman/FoodOrderAgent.postman_collection.json` into Postman. The prepare and place requests save the token and order ID into collection variables automatically.
 
@@ -165,5 +229,6 @@ For the PostgreSQL run, create the test database first: `docker compose exec db 
 - Tables are created with `create_all`. Use Alembic for schema migrations in production.
 - There is no payment integration (cash or UPI on delivery is assumed).
 - LangGraph was optional in the spec and isn't used. The function-calling loop in `agent/gemini_agent.py` is small and explicit.
-#   F o o d _ o r d e r _ A g e n t  
+#   F o o d _ o r d e r _ A g e n t 
+ 
  

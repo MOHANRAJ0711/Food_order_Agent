@@ -29,6 +29,55 @@ def _rate_from_mime(mime: str | None) -> int:
     return int(match.group(1)) if match else 24000
 
 
+# Natural neural voices (female), picked by the script of the text being spoken.
+EDGE_VOICES = {"ta": "ta-IN-PallaviNeural", "hi": "hi-IN-SwaraNeural", "en": "en-IN-NeerjaExpressiveNeural"}
+_EDGE_CACHE: dict[str, bytes] = {}  # fillers and greetings repeat: serve them instantly
+
+
+def edge_voice_for(text: str) -> str:
+    if re.search(r"[\u0B80-\u0BFF]", text):
+        return EDGE_VOICES["ta"]
+    if re.search(r"[\u0900-\u097F]", text):
+        return EDGE_VOICES["hi"]
+    return EDGE_VOICES["en"]
+
+
+def _edge_tts(text: str) -> bytes:
+    """MP3 from Microsoft's neural voices (the Edge "Read Aloud" service, used through edge-tts: free, no key,
+    unofficial - it can change or stop working, so keep the browser voice as the fallback)."""
+    import asyncio
+
+    import edge_tts
+
+    voice = edge_voice_for(text)
+    key = f"{voice}|{text}"
+    if key in _EDGE_CACHE:
+        return _EDGE_CACHE[key]
+
+    async def run() -> bytes:
+        audio = bytearray()
+        async for chunk in edge_tts.Communicate(text, voice, rate="+4%").stream():
+            if chunk["type"] == "audio":
+                audio.extend(chunk["data"])
+        return bytes(audio)
+
+    try:
+        data = asyncio.run(run())
+    except Exception as exc:  # network / service change: the page falls back to the browser voice
+        raise LLMUnavailableError(f"Neural voice unavailable ({type(exc).__name__}).") from exc
+    if not data:
+        raise LLMUnavailableError("Neural voice returned no audio.")
+    if len(text) <= 120:
+        if len(_EDGE_CACHE) > 300:
+            _EDGE_CACHE.clear()
+        _EDGE_CACHE[key] = data
+    return data
+
+
+def audio_mime(data: bytes) -> str:
+    return "audio/wav" if data[:4] == b"RIFF" else "audio/mpeg"
+
+
 def synthesize(text: str, voice: str | None = None, client=None) -> bytes:
     text = re.sub(r"[*_#`>]", "", (text or "")).strip()
     if not text:
@@ -36,6 +85,10 @@ def synthesize(text: str, voice: str | None = None, client=None) -> bytes:
     text = text[:MAX_TTS_CHARS]
 
     settings = get_settings()
+    if settings.tts_provider == "edge" and client is None:
+        return _edge_tts(text)
+    if settings.tts_provider != "gemini" and client is None:
+        raise LLMUnavailableError("Server voice is off (TTS_PROVIDER=browser); the page speaks with the browser voice.")
     response = generate_with_retry(
         client or get_client(),
         model=settings.gemini_tts_model,

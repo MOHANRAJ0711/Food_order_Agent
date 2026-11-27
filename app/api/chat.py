@@ -25,7 +25,7 @@ async def client_log(body: dict = Body(...)):
 @router.post("/chat")
 async def chat(body: ChatRequest):
     session_service.validate_session_id(body.session_id)
-    reply = await run_in_threadpool(get_agent().chat, body.session_id, body.message)
+    reply = await run_in_threadpool(get_agent().chat, body.session_id, body.message, body.language)
     return asdict(reply)
 
 
@@ -37,27 +37,28 @@ def reset_conversation(session_id: str):
 
 
 @router.post("/voice/transcribe")
-async def transcribe(audio: UploadFile = File(...)):
+async def transcribe(audio: UploadFile = File(...), language: str | None = Form(default=None, max_length=10)):
     data = await audio.read()
-    text = await run_in_threadpool(stt.transcribe, data, audio.content_type or "audio/wav")
+    text = await run_in_threadpool(stt.transcribe, data, audio.content_type or "audio/wav", None, language)
     return {"ok": True, "transcript": text}
 
 
 @router.post("/voice/chat")
-async def voice_chat(session_id: str = Form(...), audio: UploadFile = File(...)):
+async def voice_chat(session_id: str = Form(...), audio: UploadFile = File(...),
+                     language: str | None = Form(default=None, max_length=10)):
     """Audio in -> transcript -> agent reply (text). Fetch speech via /voice/tts."""
     session_service.validate_session_id(session_id)
     data = await audio.read()
-    transcript = await run_in_threadpool(stt.transcribe, data, audio.content_type or "audio/wav")
+    transcript = await run_in_threadpool(stt.transcribe, data, audio.content_type or "audio/wav", None, language)
     if not transcript:
         return {"transcript": "", "reply": "Sorry, I couldn't hear anything. Please try again.",
                 "session_id": session_id, "tool_calls": [], "cart": None, "order_id": None,
                 "awaiting_confirmation": None}
-    reply = await run_in_threadpool(get_agent().chat, session_id, transcript)
+    reply = await run_in_threadpool(get_agent().chat, session_id, transcript, language)
     return {"transcript": transcript, **asdict(reply)}
 
 
 @router.post("/voice/tts")
 async def text_to_speech(body: TTSRequest):
     audio = await run_in_threadpool(tts.synthesize, body.text, body.voice)
-    return Response(content=audio, media_type="audio/wav")
+    return Response(content=audio, media_type=tts.audio_mime(audio))

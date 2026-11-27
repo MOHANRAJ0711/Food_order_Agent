@@ -63,7 +63,10 @@ def calculate_bill(
             session.coupon_code = code
         else:
             notes.append(f"Coupon '{coupon_code}' is not valid.")
-    db.commit()
+    if remove_coupon or coupon_code:
+        # Only commit when something changed: an unconditional commit here released the
+        # row locks place_order holds, letting parallel submissions of one token through.
+        db.commit()
 
     lines = cart_service.cart_lines(db, session)
     if not lines:
@@ -84,12 +87,18 @@ def calculate_bill(
                 "quantity": line.quantity,
                 "unit_price": money_out(unit),
                 "total_price": money_out(total),
+                **({"note": line.note} if line.note else {}),
             }
         )
 
-    delivery = money(0) if subtotal >= settings.free_delivery_threshold else money(settings.delivery_charge)
-    if delivery == 0:
-        notes.append(f"Free delivery on orders of {money_out(settings.free_delivery_threshold)} or more.")
+    takeaway = session.fulfilment == "pickup"
+    if takeaway:
+        delivery = money(0)
+        notes.append("Takeaway: no delivery charge.")
+    else:
+        delivery = money(0) if subtotal >= settings.free_delivery_threshold else money(settings.delivery_charge)
+        if delivery == 0:
+            notes.append(f"Free delivery on orders of {money_out(settings.free_delivery_threshold)} or more.")
 
     discount = money(0)
     applied_coupon = None
@@ -119,6 +128,7 @@ def calculate_bill(
         "tax": money_out(tax),
         "delivery_charge": money_out(delivery),
         "total_amount": money_out(total),
+        "order_type": "takeaway" if takeaway else "delivery",
         "notes": notes,
     }
     if unavailable:

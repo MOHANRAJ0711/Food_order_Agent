@@ -22,6 +22,8 @@
     menuSearch: $("#menuSearch"), tabs: $("#categoryTabs"), menuList: $("#menuList"),
     sttMode: $("#sttMode"), ttsMode: $("#ttsMode"), lang: $("#langSel"), voiceSel: $("#voiceSel"), testVoice: $("#testVoice"),
     bargeIn: $("#bargeIn"), sensitivity: $("#sensitivity"),
+    shopRow: $("#shopRow"), shopDot: $("#shopDot"), shopText: $("#shopText"), pause: $("#pauseSel"),
+    callTimer: $("#callTimer"),
   };
   const isMobile = () => matchMedia("(max-width: 860px)").matches;
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -41,11 +43,14 @@
   let assistantName = "Priya";
   let restaurantName = "our kitchen";
   let cartItemCount = 0;
+  let shop = null;  // /api/branches: are our kitchens open right now?
+  let serverTts = "gemini";
   let greeted = false;  // greet once per page load (and again after "New order")
   let menuData = [];
   let activeCategory = "All";
 
-  for (const [el, key] of [[els.sttMode, "stt2"], [els.ttsMode, "tts"], [els.lang, "lang"], [els.sensitivity, "sensitivity"]]) {
+  for (const [el, key] of [[els.sttMode, "stt2"], [els.ttsMode, "tts"], [els.lang, "lang"], [els.sensitivity, "sensitivity"],
+                           [els.pause, "pause"]]) {
     el.value = store.get(`foodagent.${key}`, el.value);
     if (el.selectedIndex < 0) el.selectedIndex = 0;  // stale saved value (e.g. the removed "off" voice option)
     el.addEventListener("change", () => store.set(`foodagent.${key}`, el.value));
@@ -83,7 +88,7 @@
   let inCall = false;
 
   const LABELS = {
-    idle: () => "Tap to start talking",
+    idle: () => `Tap to call ${assistantName}`,
     listening: () => "Listening… just talk",
     thinking: () => "Thinking…",
     speaking: () => (els.bargeIn.checked && els.sttMode.value === "browser"
@@ -108,6 +113,20 @@
     // thinking: ignore taps until the reply arrives
   }
 
+  // A new call = a new customer session with an empty cart. Earlier orders stay in the database and can be
+  // found on any call by order number + mobile; an unfinished cart from a dropped call is offered back by
+  // the assistant once the caller gives their mobile number.
+  async function startFreshSession() {
+    sessionId = newId();
+    store.set("foodagent.session", sessionId);
+    greeted = false;
+    cartItemCount = 0;
+    clearCaptions();
+    els.orderCard.hidden = true;
+    await refreshCart();
+    refreshBill();
+  }
+
   let starting = false;
   async function startCall() {
     if (inCall || starting) return;
@@ -115,9 +134,17 @@
     try {
       clearError();
       if (!(await openMic())) return;  // mic level is used for turn-taking and for talking over the assistant
+      await startFreshSession();  // every call is a new caller: empty cart (old orders: ask by order number)
       inCall = true;
+      silencePrompts = 0;
+      startCallTimer();
       startMonitor();
-      if (!greeted) return greet();
+      if (!greeted) {
+        setState("thinking", "Connecting…");
+        await ring();
+        if (!inCall) return;
+        return greet();
+      }
       listen();
     } finally {
       starting = false;
@@ -153,18 +180,113 @@
   }
 
   // ---------------------------------------------------------------- greeting (no LLM call: instant)
+  // Everything the app itself says on the call, in the customer's chosen language (Settings → Language).
+  const PHRASES = {
+    en: {
+      greet: () => `Vanakkam! Welcome to ${restaurantName}. Thank you for calling us. How can I help you today?`,
+      closed: (hello, opens) => `${hello}! ${restaurantName}, this is ${assistantName}. I'm so sorry, our kitchens are ` +
+        `closed right now - we take orders again from ${opens}. I can still check on an order you've placed.`,
+      back: (hello, n) => `${hello}, welcome back! You've still got ${n} item${n === 1 ? "" : "s"} in your cart. ` +
+        `Shall I add anything, or place the order?`,
+      fillers: FILLER_EN_GENERIC(), still: ["Still on it, just a moment.", "Almost there, thanks for waiting."],
+      stillThere: "Hello? Are you still there?",
+      hangup: "I'll hang up now - call back anytime. Thank you!",
+      trouble: "Sorry, I had a little trouble there. Could you say that again?",
+    },
+    ta: {
+      greet: () => `வணக்கம்! ${restaurantName}-க்கு வரவேற்கிறோம். அழைத்ததற்கு நன்றி. உங்களுக்கு எப்படி உதவலாம்?`,
+      closed: (_, opens) => `வணக்கம்! ${restaurantName}, நான் ${assistantName}. மன்னிக்கணும், இப்போ கிச்சன் மூடியிருக்கு. ` +
+        `${opens} முதல் ஆர்டர் எடுப்போம்.`,
+      back: (_, n) => `வணக்கம்! மறுபடியும் வந்ததுக்கு நன்றி. உங்க கார்ட்ல ${n} ஐட்டம் இருக்கு. இன்னும் ஏதாவது ` +
+        `சேர்க்கணுமா, இல்ல ஆர்டர் பண்ணிடலாமா?`,
+      fillers: ["ஒரு நிமிஷம்.", "சரி, பார்க்கிறேன்.", "கொஞ்சம் பொறுங்க."],
+      still: ["இன்னும் கொஞ்சம் நேரம் தான்.", "கிட்டத்தட்ட முடிஞ்சது, காத்திருந்ததுக்கு நன்றி."],
+      stillThere: "ஹலோ? லைன்ல இருக்கீங்களா?",
+      hangup: "சரி, கால் கட் பண்றேன். எப்போ வேணும்னாலும் மறுபடியும் கூப்பிடுங்க. நன்றி!",
+      trouble: "மன்னிக்கணும், சின்ன பிரச்சனை. இன்னொரு தடவை சொல்ல முடியுமா?",
+    },
+    hi: {
+      greet: () => `नमस्ते! ${restaurantName} में आपका स्वागत है। कॉल करने के लिए धन्यवाद। मैं आपकी कैसे मदद कर सकती हूँ?`,
+      closed: (_, opens) => `नमस्ते! ${restaurantName}, मैं ${assistantName}। माफ़ कीजिए, अभी किचन बंद है। ` +
+        `हम ${opens} से ऑर्डर लेंगे।`,
+      back: (_, n) => `नमस्ते, फिर से स्वागत है! आपके कार्ट में ${n} आइटम हैं। और कुछ जोड़ना है या ऑर्डर कर दें?`,
+      fillers: ["एक सेकंड।", "ठीक है, देखती हूँ।", "बस एक पल।"],
+      still: ["बस थोड़ा सा और।", "लगभग हो गया, इंतज़ार के लिए शुक्रिया।"],
+      stillThere: "हैलो? आप लाइन पर हैं?",
+      hangup: "ठीक है, मैं कॉल रख रही हूँ। जब चाहें दोबारा कॉल कीजिए। धन्यवाद!",
+      trouble: "माफ़ कीजिए, थोड़ी दिक्कत हुई। क्या आप दोबारा बोल सकते हैं?",
+    },
+  };
+  function FILLER_EN_GENERIC() { return ["One sec.", "Okay, one moment.", "Sure, give me a second.", "Let me see.", "Alright, one sec."]; }
+  const langBase = () => els.lang.value.split("-")[0];
+  const phrase = (key) => (PHRASES[langBase()] || PHRASES.en)[key];
+
   function greetingText() {
     const h = new Date().getHours();
     const hello = h < 12 ? "Good morning" : h < 17 ? "Good afternoon" : "Good evening";
-    if (cartItemCount > 0) {
-      const items = `${cartItemCount} item${cartItemCount === 1 ? "" : "s"}`;
-      return `${hello}, welcome back! You've still got ${items} in your cart. I can add more, change anything, ` +
-        `tell you the bill or place the order. What would you like to do?`;
-    }
-    return `${hello}! I'm ${assistantName} from ${restaurantName}. I can help you find something tasty on our menu, ` +
-      `add it to your order, tell you the bill, and get it delivered. You can also ask me to track an order. ` +
-      `So, what are you in the mood for today?`;
+    if (shop && !shop.any_open && shop.branches.length) return phrase("closed")(hello, shop.branches[0].opens_at);
+    if (cartItemCount > 0) return phrase("back")(hello, cartItemCount);
+    return phrase("greet")(hello);
   }
+
+  // Two short rings before the greeting: it should feel like the call is being picked up.
+  async function ring() {
+    if (!audioCtx) return;
+    try {
+      if (audioCtx.state === "suspended") await audioCtx.resume();
+      const t0 = audioCtx.currentTime + 0.05;
+      for (const start of [0, 0.45]) {
+        const gain = audioCtx.createGain();
+        gain.gain.setValueAtTime(0, t0 + start);
+        gain.gain.linearRampToValueAtTime(0.08, t0 + start + 0.02);
+        gain.gain.setValueAtTime(0.08, t0 + start + 0.33);
+        gain.gain.linearRampToValueAtTime(0, t0 + start + 0.38);
+        gain.connect(audioCtx.destination);
+        for (const f of [400, 450]) {  // the classic Indian/UK "ring-ring" pair
+          const osc = audioCtx.createOscillator();
+          osc.frequency.value = f; osc.connect(gain); osc.start(t0 + start); osc.stop(t0 + start + 0.4);
+        }
+      }
+      await sleep(1300);
+    } catch { /* a missing ring must never block the call */ }
+  }
+
+  // ---------------------------------------------------------------- call timer
+  let callTimer = null, callStartedAt = 0;
+  function startCallTimer() {
+    callStartedAt = Date.now();
+    els.callTimer.hidden = false;
+    const tick = () => {
+      const s = Math.floor((Date.now() - callStartedAt) / 1000);
+      els.callTimer.textContent = `${String(Math.floor(s / 60)).padStart(2, "0")}:${String(s % 60).padStart(2, "0")}`;
+    };
+    tick();
+    callTimer = setInterval(tick, 1000);
+  }
+  function stopCallTimer() { clearInterval(callTimer); callTimer = null; }
+
+  // ---------------------------------------------------------------- silence on the line
+  // Like a person on the phone: after a long silence ask "are you still there?", then hang up politely.
+  const CALL = { stillThereMs: 10000, hangupMs: 14000 };
+  let silencePrompts = 0, silenceBusy = false;
+  async function onSilence() {
+    if (silenceBusy) return;
+    silenceBusy = true;
+    stopListening();
+    try {
+      if (silencePrompts === 0) {
+        silencePrompts = 1;
+        if (await say(phrase("stillThere"))) listen();
+      } else {
+        silencePrompts = 0;
+        await say(phrase("hangup"));
+        endCall("Call ended · no one on the line");
+      }
+    } finally {
+      silenceBusy = false;
+    }
+  }
+
   async function greet() {
     greeted = true;
     const text = greetingText();
@@ -202,13 +324,25 @@
   }
   function playFiller(text) {
     if (!inCall || state !== "thinking") return;
-    fillerPlaying = new Promise((resolve) => browserSpeak(text, resolve)).then(() => { fillerPlaying = null; });
+    fillerPlaying = new Promise((resolve) => {
+      if (serverTts !== "edge") return browserSpeak(text, resolve);
+      // Same natural voice as the replies (cached on the server, so it starts quickly).
+      api("/api/voice/tts", { method: "POST", body: JSON.stringify({ text }) }).then((blob) => {
+        if (!inCall || state !== "thinking") return resolve();
+        const url = URL.createObjectURL(blob), audio = new Audio(url);
+        audio.addEventListener("ended", () => { URL.revokeObjectURL(url); resolve(); });
+        audio.addEventListener("error", resolve);
+        audio.play().catch(resolve);
+      }).catch(() => browserSpeak(text, resolve));
+    }).then(() => { fillerPlaying = null; });
   }
   function startFillers(userText) {
     stopFillers();
-    const pool = (userText && FILLER.intents.find(([re]) => re.test(userText))?.[1]) || FILLER.generic;
+    const english = langBase() === "en";
+    const pool = (english && userText && FILLER.intents.find(([re]) => re.test(userText))?.[1]) || phrase("fillers");
+    const still = phrase("still");
     fillerTimers.push(setTimeout(() => playFiller(pickFiller(pool)), FILLER.delayMs));
-    FILLER.stillMs.forEach((ms, i) => fillerTimers.push(setTimeout(() => playFiller(FILLER.still[i]), ms)));
+    FILLER.stillMs.forEach((ms, i) => fillerTimers.push(setTimeout(() => playFiller(still[i]), ms)));
   }
   function stopFillers() {  // cancels upcoming fillers; one already playing is allowed to finish
     fillerTimers.forEach(clearTimeout);
@@ -217,6 +351,7 @@
 
   function endCall(label) {
     inCall = false;
+    stopCallTimer();
     stopFillers();
     stopDuplex();
     stopListening();
@@ -275,7 +410,10 @@
     if (data.order_id || tools.some((t) => ["track_order", "cancel_order", "place_order", "get_order_history"].includes(t))) refreshOrder();
 
     if (!inCall) return;  // call ended while we were thinking: show the reply, don't speak
+    silencePrompts = 0;
     if (await say(data.reply)) {
+      // The assistant said goodbye (customer was done): hang up, like a real call.
+      if (data.end_call) return endCall("Call ended · thanks for calling!");
       await sleep(250);    // let the speaker go quiet before the mic re-opens
       if (inCall && state === "speaking") listen();
     }
@@ -296,7 +434,8 @@
     showUser(text);
     startFillers(text);
     try {
-      const data = await api("/api/chat", { method: "POST", body: JSON.stringify({ session_id: sessionId, message: text }) });
+      const data = await api("/api/chat", { method: "POST",
+        body: JSON.stringify({ session_id: sessionId, message: text, language: els.lang.value }) });
       if (data.ignored) { showUser(""); return listenQuietly(); }
       await handleReply(data);
     } catch (e) {
@@ -316,7 +455,7 @@
     stopFillers();
     if (fillerPlaying) await fillerPlaying;
     if (!inCall) return;
-    if (await say("Sorry, I had a little trouble there. Could you say that again?")) listen();
+    if (await say(phrase("trouble"))) listen();
   }
 
   // ---------------------------------------------------------------- two-way talk (interrupt by speaking)
@@ -396,7 +535,10 @@
     return new Promise((resolve) => {
       speakDone = resolve;
       const finish = () => { if (speakDone === resolve) { speakDone = null; resolve(); } };
-      if (els.ttsMode.value !== "gemini") return browserSpeak(text, finish);
+      // Natural server voice by default; the browser's own voice only if chosen or the server has none.
+      if (serverTts === "browser" || (serverTts === "gemini" && els.ttsMode.value !== "gemini")) {
+        return browserSpeak(text, finish);
+      }
       api("/api/voice/tts", { method: "POST", body: JSON.stringify({ text }) }).then((blob) => {
         if (speakDone !== resolve) return;  // interrupted while fetching audio
         const url = URL.createObjectURL(blob);
@@ -405,7 +547,7 @@
         currentAudio.addEventListener("error", finish);
         return currentAudio.play();
       }).catch((e) => {
-        console.warn("Gemini TTS failed, using browser voice:", e.message);
+        console.warn("Server voice failed, using browser voice:", e.message);
         if (speakDone === resolve) browserSpeak(text, finish);
       });
     });
@@ -448,12 +590,28 @@
     els.voiceSel.value = list.some((v) => v.name === saved) ? saved : "";
   }
 
+  let voiceNoticeShown = false;
+  function showVoiceNotice(text) {
+    if (voiceNoticeShown) return;  // once per page load is enough
+    voiceNoticeShown = true;
+    els.hint.textContent = text;
+    reportClientError("no-browser-voice", els.lang.value);
+  }
+
   // Calls onDone exactly once: when the last sentence ends, is cancelled, or the safety timer fires.
   function browserSpeak(text, onDone = () => {}) {
     let finished = false, timer = null;
     const fin = () => { if (finished) return; finished = true; clearTimeout(timer); onDone(); };
     if (!window.speechSynthesis) return fin();
     const voice = pickVoice();
+    const base = els.lang.value.split("-")[0];
+    if (base !== "en" && (!voice || !voice.lang.toLowerCase().startsWith(base))) {
+      // e.g. Tamil in Chrome on Windows: no Tamil voice exists, and an English voice can't read Tamil script
+      // (it stays silent or garbles it). Say so instead of failing quietly; the reply is still on screen.
+      showVoiceNotice(`This browser has no ${els.lang.selectedOptions[0]?.textContent || base} voice, so replies are shown as ` +
+        "text only. Open this page in Microsoft Edge for a natural female Tamil/Hindi voice.");
+      return fin();
+    }
     // Speak sentence by sentence: more natural pauses, and avoids Chrome cutting off long utterances.
     const parts = (text.replace(/\s+/g, " ").match(/[^.!?]+[.!?]*["')]*\s*/g) || [text]).filter((p) => p.trim());
     if (!parts.length) return fin();
@@ -494,6 +652,14 @@
     normal: { min: 0.03,  minSpeechMs: 450 },
     high:   { min: 0.015, minSpeechMs: 300 },  // quiet voice or far from the mic
   };
+  // How long a pause must last before the customer counts as finished ("Wait before replying" setting).
+  // Callers pause mid-order to think ("paneer tikka... and... butter chicken"); cutting in there split one
+  // order into several turns. A short burst of speech gets extra time: it's usually the start of a sentence.
+  const PAUSE_MS = { short: 1200, normal: 2000, long: 3000 };
+  function endOfTurnMs(t) {
+    const base = PAUSE_MS[els.pause?.value] || PAUSE_MS.normal;
+    return t.speechMs < 1200 ? base + 800 : base;
+  }
   let micStream = null, audioCtx = null, analyser = null;
   let recorder = null, chunks = [], vadTimer = null;
   let turn = null;   // per-utterance detector state, reset by listen()
@@ -525,7 +691,8 @@
         const threshold = Math.max(VAD.bargeInMin, echo * VAD.bargeInFactor);
         if (rms > threshold) bargeMs += dt;
         else bargeMs = Math.max(0, bargeMs - dt / 2);
-        if (bargeMs >= VAD.bargeInMs) { stopSpeaking(); listen(); }  // clearly louder than the echo: the user is talking
+        // Clearly louder than the echo: the user is talking. Keep the words that triggered the detection.
+        if (bargeMs >= VAD.bargeInMs) { const pre = bargeMs + 300; stopSpeaking(); listen(pre); }
         return;
       }
       wasSpeaking = false;
@@ -546,7 +713,11 @@
       els.orb.style.setProperty("--level", Math.min(1, rms * 10).toFixed(3));
       const browserMode = !!browserRec;  // browser recognition: words arriving also count as voice (see listenBrowser)
       if (!browserMode && (!recorder || recorder.state !== "recording")) return;
-      if (turn.heard && now - turn.lastVoice > VAD.silenceMs) return finishListening();
+      if (turn.heard) silencePrompts = 0;
+      if (turn.heard && now - turn.lastVoice > endOfTurnMs(turn)) return finishListening();
+      if (!turn.heard && turn.speechMs < 300 && now - turn.t0 >(silencePrompts ? CALL.hangupMs : CALL.stillThereMs)) {
+        return onSilence();
+      }
       if (!browserMode && !turn.heard && now - turn.t0 > VAD.idleResetMs) return restartRecorder();
       if (now - turn.t0 > VAD.maxMs) return finishListening();
     }, VAD.intervalMs);
@@ -564,28 +735,81 @@
     audioCtx = new (window.AudioContext || window.webkitAudioContext)();
     analyser = audioCtx.createAnalyser();
     analyser.fftSize = 1024;
-    audioCtx.createMediaStreamSource(micStream).connect(analyser);
+    const source = audioCtx.createMediaStreamSource(micStream);
+    source.connect(analyser);
+    startTap(source);
     return true;
   }
+
+  // ---------------------------------------------------------------- always-on mic tap (no lost first words)
+  // MediaRecorder only starts after the assistant stops talking (or ~400 ms into an interruption) and needs a
+  // moment to spin up, so the start of what people say was lost: "can you tell me all the items" arrived as
+  // "all the items", "I'd like the paneer tikka" as "paneer tikka". The tap keeps the last PREROLL_MAX_MS of raw
+  // audio at all times, so a turn can begin with the words spoken just before recording "started".
+  const PREROLL_MAX_MS = 2000;
+  let tap = null;
+  function startTap(source) {
+    if (!audioCtx.createScriptProcessor) return;  // very old browser: MediaRecorder fallback below
+    const node = audioCtx.createScriptProcessor(2048, 1, 1);
+    tap = { node, source, rate: audioCtx.sampleRate, ring: [], ringSamples: 0, capture: null };
+    node.onaudioprocess = (e) => {
+      const data = new Float32Array(e.inputBuffer.getChannelData(0));  // copy: the browser reuses the buffer
+      if (tap.capture) tap.capture.push(data);
+      tap.ring.push(data); tap.ringSamples += data.length;
+      const keep = tap.rate * PREROLL_MAX_MS / 1000;
+      while (tap.ring.length > 1 && tap.ringSamples - tap.ring[0].length >= keep) tap.ringSamples -= tap.ring.shift().length;
+    };
+    source.connect(node);
+    node.connect(audioCtx.destination);  // must be connected to run; it outputs silence
+  }
+  class TapRecorder {  // same surface as MediaRecorder as far as this file is concerned
+    constructor(prerollMs = 0) {
+      this.state = "recording"; this.onstop = null; this.mimeType = "audio/pcm";
+      const want = Math.round(tap.rate * Math.min(prerollMs, PREROLL_MAX_MS) / 1000);
+      const pre = []; let have = 0;
+      for (let i = tap.ring.length - 1; i >= 0 && have < want; i--) {
+        const chunk = tap.ring[i], need = want - have;
+        pre.unshift(chunk.length <= need ? chunk : chunk.subarray(chunk.length - need));
+        have += Math.min(chunk.length, need);
+      }
+      this.chunks = pre;
+      tap.capture = this.chunks;
+    }
+    get samples() { return this.chunks.reduce((n, c) => n + c.length, 0); }
+    stop() {
+      if (this.state !== "recording") return;
+      this.state = "inactive";
+      if (tap && tap.capture === this.chunks) tap.capture = null;
+      if (this.onstop) this.onstop();
+    }
+  }
+
   function closeMic() {
     stopMonitor();
+    if (tap) { tap.node.onaudioprocess = null; tap.source.disconnect(tap.node); tap.node.disconnect(); tap = null; }
     if (micStream) micStream.getTracks().forEach((t) => t.stop());
     if (audioCtx) audioCtx.close();
     micStream = audioCtx = analyser = null;
   }
 
-  function listen() {
+  // prerollMs: include this much audio from just before now (used when the user talked over the assistant).
+  function listen(prerollMs = 0) {
     if (!inCall) return;
     clearError();
     turn = newTurn();
     if (els.sttMode.value === "browser") return listenBrowser();
     if (!micStream) return endCall();
-    startRecorder();
+    startRecorder(prerollMs);
     setState("listening");
   }
 
-  function startRecorder() {
+  function startRecorder(prerollMs = 0) {
     chunks = [];
+    if (tap) {
+      recorder = new TapRecorder(prerollMs);
+      recorder.onstop = onRecorded;
+      return;
+    }
     recorder = new MediaRecorder(micStream);
     recorder.ondataavailable = (e) => e.data.size && chunks.push(e.data);
     recorder.onstop = onRecorded;
@@ -608,16 +832,19 @@
   }
 
   async function onRecorded() {
-    const blob = new Blob(chunks, { type: recorder.mimeType });
+    const rec = recorder;
     recorder = null;
     if (!inCall) return;
-    if (blob.size < 2000) return listen();
+    const fromTap = rec instanceof TapRecorder;
+    const blob = fromTap ? null : new Blob(chunks, { type: rec.mimeType });
+    if (fromTap ? rec.samples < tap.rate * 0.25 : blob.size < 2000) return listen();
     setState("thinking", "Listening done · thinking…");
     startFillers();  // words aren't known yet (transcription happens on the server): generic fillers
     try {
       const form = new FormData();
       form.append("session_id", sessionId);
-      form.append("audio", await toWav(blob), "speech.wav");
+      form.append("language", els.lang.value);  // transcribe in this script and reply in this language
+      form.append("audio", fromTap ? await pcmToWav(rec.chunks, tap.rate) : await toWav(blob), "speech.wav");
       const data = await api("/api/voice/chat", { method: "POST", body: form });
       // Only noise, or talk not meant for the assistant (someone else, a TV): don't answer, keep listening.
       if (!data.transcript || data.ignored) return listenQuietly();
@@ -632,6 +859,18 @@
     const ctx = new (window.AudioContext || window.webkitAudioContext)();
     const decoded = await ctx.decodeAudioData(await blob.arrayBuffer());
     ctx.close();
+    return encodeWav16k(decoded);
+  }
+  // Raw tap samples (mic sample rate) -> 16 kHz mono 16-bit WAV.
+  async function pcmToWav(chunkList, sampleRate) {
+    const total = chunkList.reduce((n, c) => n + c.length, 0);
+    const buffer = new AudioBuffer({ length: Math.max(1, total), numberOfChannels: 1, sampleRate });
+    const data = buffer.getChannelData(0);
+    let offset = 0;
+    for (const c of chunkList) { data.set(c, offset); offset += c.length; }
+    return encodeWav16k(buffer);
+  }
+  async function encodeWav16k(decoded) {
     const rate = 16000;
     const offline = new OfflineAudioContext(1, Math.ceil(decoded.duration * rate), rate);
     const src = offline.createBufferSource();
@@ -762,6 +1001,10 @@
           <button type="button" aria-label="Remove" title="Remove">✕</button>
         </div>`;
       li.querySelector(".item-name span:last-child").textContent = it.food_name;
+      if (it.note) {  // customisation, e.g. "less spicy" (textContent: customer text is never parsed as HTML)
+        const note = document.createElement("div"); note.className = "item-sub"; note.textContent = `“${it.note}”`;
+        li.querySelector(".item-main").appendChild(note);
+      }
       const [dec, inc, rm] = li.querySelectorAll(".qty button");
       dec.onclick = () => cartOp("PATCH", it.food_id, { quantity: it.quantity - 1 });
       inc.onclick = () => cartOp("PATCH", it.food_id, { quantity: it.quantity + 1 });
@@ -791,23 +1034,45 @@
     } catch (e) { console.warn(e); }
   }
 
-  const STEPS = ["Confirmed", "Preparing", "Out for Delivery", "Delivered"];
+  const STEPS = ["Scheduled", "Confirmed", "Preparing", "Out for Delivery", "Delivered"];
+  const esc = (t) => String(t ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
   async function refreshOrder() {
     try {
       const { order } = await api(S("/orders/latest"));
       els.orderCard.hidden = false;
-      const idx = STEPS.indexOf(order.status);
+      // Scheduled orders show all five steps; ASAP orders skip "Scheduled".
+      const takeaway = order.fulfilment === "takeaway";
+      let steps = order.order_type === "scheduled" ? STEPS : STEPS.slice(1);
+      if (takeaway) steps = steps.map((s) => s === "Out for Delivery" ? "Ready for Pickup" : s).filter((s) => s !== "Delivered");
+      const idx = steps.indexOf(order.status);
       const done = order.status === "Cancelled" || order.status === "Delivered";
-      const eta = new Date(order.estimated_delivery_at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+      const eta = new Date(order.estimated_delivery_at);
+      const when = order.order_type === "scheduled"
+        ? `Scheduled: ${eta.toLocaleDateString([], { day: "numeric", month: "short" })}, ${eta.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}`
+        : `${takeaway ? "Ready" : "Arrives"} ~${eta.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}`;
+      const where = takeaway ? `Takeaway${order.branch ? ` from ${esc(order.branch)}` : ""}` : order.area ?`${esc(order.area)}${order.distance_km != null ? ` · ${order.distance_km} km` : ""}` : "";
       els.orderBox.innerHTML = `
         <div class="oid"></div>
-        <div class="status-label ${order.status === "Cancelled" ? "cancelled" : ""}">${order.status}</div>
-        ${order.status === "Cancelled" ? "" : `<div class="status-steps">${STEPS.map((_, i) => `<span class="${i <= idx ? "done" : ""}"></span>`).join("")}</div>`}
-        <div class="order-meta">${fmt(order.total_amount)} · ${order.items.reduce((a, i) => a + i.quantity, 0)} items${done ? "" : ` · ETA ${eta}`}</div>`;
+        <div class="status-label ${order.status === "Cancelled" ? "cancelled" : ""}">${esc(order.status)}</div>
+        ${order.status === "Cancelled" ? "" : `<div class="status-steps">${steps.map((_, i) => `<span class="${i <= idx ? "done" : ""}"></span>`).join("")}</div>`}
+        <div class="order-meta">${fmt(order.total_amount)} · ${order.items.reduce((a, i) => a + i.quantity, 0)} items${done ? "" : ` · ${when}`}</div>
+        ${where ? `<div class="order-meta">${where}${order.branch && !takeaway ? ` · from ${esc(order.branch)}` : ""}</div>` : ""}`;
       els.orderBox.querySelector(".oid").textContent = order.order_id;
     } catch (e) {
       if (e.status !== 404) console.warn(e);
     }
+  }
+
+  async function refreshShop() {
+    try {
+      shop = await api("/api/branches");
+      const open = shop.branches.filter((b) => b.open_now);
+      els.shopRow.hidden = false;
+      els.shopDot.className = `dot ${open.length ? "ok" : "err"}`;
+      els.shopText.textContent = open.length
+        ? `Kitchens open · closes ${open[0].closes_at}`
+        : `Closed · opens ${shop.branches[0]?.opens_at ?? ""}`;
+    } catch (e) { console.warn(e); }
   }
 
   // ---------------------------------------------------------------- menu dialog
@@ -917,12 +1182,13 @@
     try {
       const [health, cfg] = await Promise.all([api("/api/health"), api("/api/config")]);
       currency = cfg.currency;
+      serverTts = cfg.tts_provider || "gemini";  // "browser": the server has no voice, speak locally straight away
       assistantName = cfg.assistant_name || assistantName;
       restaurantName = cfg.restaurant_name || restaurantName;
       els.botName.textContent = assistantName;
       els.hero.textContent = `Hi, I'm ${assistantName}. Just talk to me like a normal phone call.`;
       els.brand.textContent = cfg.restaurant_name; els.title.textContent = cfg.restaurant_name; document.title = cfg.restaurant_name;
-      els.statusText.textContent = health.gemini_configured ? "Assistant online" : "Gemini API key missing";
+      els.statusText.textContent = health.gemini_configured ? `Assistant online · ${health.model || ""}` : "AI API key missing";
       els.statusDot.className = `dot ${health.gemini_configured ? "ok" : "err"}`;
     } catch {
       els.statusText.textContent = "Server offline"; els.statusDot.className = "dot err";
@@ -930,8 +1196,9 @@
     if (!navigator.mediaDevices?.getUserMedia || !window.MediaRecorder) {
       els.hint.textContent = "This browser can't record audio. Use a recent Chrome, Edge or Safari on http://localhost or https.";
     }
-    await refreshCart();  // first call creates the session; then the rest in parallel
+    await Promise.all([refreshCart(), refreshShop()]);  // cart call creates the session; shop status feeds the greeting
     loadMenu(); refreshBill(); refreshOrder();
+    setInterval(refreshShop, 60_000);
     autoStart();
   }
   init();

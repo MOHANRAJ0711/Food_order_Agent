@@ -232,3 +232,8 @@ h1, h2 { margin: 0; font-weight: 600; }
 .field.check { flex-direction: row; align-items: flex-start; gap: 10px; color: var(--text); cursor: pointer; }
 .field.check input { margin-top: 4px; accent-color: var(--accent); width: 16px; height: 16px; flex: none; }
 .field.check small { display: block; color: var(--faint); font-size: .78rem; }
+
+/* Call timer under the orb, like a phone screen. */
+.call-timer { margin-top: 4px; font-variant-numeric: tabular-nums; font-size: .85rem; color: var(--faint); letter-spacing: .04em; }
+.end-btn { color: #fff; background: #d93025; border-color: #d93025; }
+.end-btn:hover { background: #b3261e; border-color: #b3261e; }

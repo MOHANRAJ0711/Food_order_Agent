@@ -42,7 +42,8 @@ def get_client() -> genai.Client:
     return genai.Client(
         api_key=settings.gemini_api_key,
         # Hard timeout so a stuck request can't hang the conversation; we do our own retries.
-        http_options=types.HttpOptions(timeout=settings.gemini_timeout_seconds * 1000),
+        # v1beta: the stable v1 endpoint rejects TTS `speechConfig` ("Unknown name speechConfig").
+        http_options=types.HttpOptions(timeout=settings.gemini_timeout_seconds * 1000, api_version="v1beta"),
     )
 
 

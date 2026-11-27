@@ -10,6 +10,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
+from sqlalchemy.exc import DBAPIError
 
 from app.agent.gemini_client import LLMUnavailableError
 from app.api import admin, chat, menu, sessions
@@ -61,6 +62,19 @@ async def llm_error_handler(_: Request, exc: LLMUnavailableError):
     )
 
 
+@app.exception_handler(DBAPIError)
+async def database_error_handler(_: Request, exc: DBAPIError):
+    # Never let a database outage look like success: callers (and the agent) must not claim anything was saved.
+    log.error("Database error: %s", exc.__class__.__name__, exc_info=exc)
+    return JSONResponse(
+        status_code=503,
+        content={"ok": False, "error": "database_unavailable",
+                 "message": "Our order system is having trouble right now, so nothing could be confirmed. "
+                            "Please try again in a moment; if you were placing an order, check its status "
+                            "before ordering again."},
+    )
+
+
 @app.exception_handler(RequestValidationError)
 async def request_validation_handler(_: Request, exc: RequestValidationError):
     return JSONResponse(
@@ -72,13 +86,18 @@ async def request_validation_handler(_: Request, exc: RequestValidationError):
 
 @app.get("/api/health")
 def health():
-    return {"ok": True, "gemini_configured": bool(get_settings().gemini_api_key)}
+    s = get_settings()
+    configured = bool(s.gemini_api_key) if s.llm_provider == "gemini" else bool(s.llm_api_key or "localhost" in s.llm_base_url)
+    # "gemini_configured" kept for older frontends; it means "the AI provider is configured".
+    return {"ok": True, "gemini_configured": configured, "llm_provider": s.llm_provider,
+            "model": s.gemini_model if s.llm_provider == "gemini" else s.llm_model}
 
 
 @app.get("/api/config")
 def public_config():
     s = get_settings()
-    return {"restaurant_name": s.restaurant_name, "assistant_name": s.assistant_name, "currency": s.currency_symbol}
+    return {"restaurant_name": s.restaurant_name, "assistant_name": s.assistant_name, "currency": s.currency_symbol,
+            "tts_provider": s.tts_provider}
 
 
 app.include_router(menu.router)

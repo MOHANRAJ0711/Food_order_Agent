@@ -5,7 +5,7 @@ def _id(client, name):
     return client.get("/api/menu/search", params={"q": name}).json()["results"][0]["food_id"]
 
 
-DELIVERY = {"name": "Ravi Kumar", "phone": "9876543210", "address": "42 MG Road, Indiranagar, Bengaluru",
+DELIVERY = {"name": "Ravi Kumar", "phone": "9876543210", "address": "42 Usman Road, T. Nagar, Chennai",
             "landmark": "Opposite Metro station"}
 
 
@@ -104,3 +104,46 @@ def test_chat_without_api_key_returns_503(client, sid):
 
 def test_invalid_session_id(client):
     assert client.get("/api/sessions/bad!/cart").status_code == 422
+
+
+ADMIN = {"X-Admin-Key": "test-admin"}
+
+
+def test_branches_and_areas(client):
+    b = client.get("/api/branches").json()
+    assert b["any_open"] and {x["city"] for x in b["branches"]} == {"Chennai", "Coimbatore", "Salem"}
+    areas = client.get("/api/areas", params={"city": "salem"}).json()
+    assert any(a["area"] == "Attur" and not a["deliverable"] for a in areas["areas"])
+    assert client.get("/api/areas/check", params={"q": "Tambaram"}).json()["branch_city"] == "Chennai"
+    r = client.get("/api/areas/check", params={"q": "Ooty"})
+    assert r.status_code == 422 and r.json()["error"] == "out_of_service_area"
+
+
+def test_eta_schedule_and_kitchen_admin(client, sid):
+    client.post(f"/api/sessions/{sid}/cart/items", json={"food_name": "Chicken Biryani", "quantity": 1000})
+    client.put(f"/api/sessions/{sid}/delivery", json=DELIVERY)
+    r = client.get(f"/api/sessions/{sid}/eta")
+    assert r.status_code == 422 and r.json()["error"] == "needs_advance_booking"
+    r = client.put(f"/api/sessions/{sid}/schedule", json={"date": r.json()["earliest_date"], "time": "19:00"})
+    assert r.status_code == 200 and r.json()["timing"]["is_bulk"]
+    token = client.post(f"/api/sessions/{sid}/orders/prepare").json()["confirmation_token"]
+    order = client.post(f"/api/sessions/{sid}/orders", json={"confirmation_token": token}).json()["order"]
+    assert order["status"] == "Scheduled"
+
+    assert client.get("/api/admin/kitchen/1").status_code == 401
+    load = client.get("/api/admin/kitchen/1", params={"on": "2026-12-06"}, headers=ADMIN).json()
+    assert load["dishes"][0]["booked"] == 1000 and load["dishes"][0]["bulk_booked"] == 1000
+    assert client.get("/api/admin/kitchen/1", params={"on": "06-12-2026"}, headers=ADMIN).status_code == 422
+
+
+def test_admin_branch_and_capacity_updates(client):
+    r = client.patch("/api/admin/branches/1", json={"closed_dates": ["2026-11-26"]}, headers=ADMIN)
+    assert r.json()["status"]["reason"] == "holiday"
+    assert client.patch("/api/admin/branches/1", json={"open_time": "23:30"}, headers=ADMIN).status_code == 422
+    assert client.patch("/api/admin/branches/1", json={"close_time": "25:00"}, headers=ADMIN).status_code == 422
+    assert client.patch("/api/admin/branches/1", json={"closed_dates": ["tomorrow"]}, headers=ADMIN).status_code == 422
+    assert client.patch("/api/admin/branches/99", json={"active": False}, headers=ADMIN).status_code == 404
+    biryani = _id(client, "chicken biryani")
+    r = client.patch(f"/api/admin/menu/{biryani}/capacity", json={"daily_capacity": 50}, headers=ADMIN)
+    assert r.json()["item"]["kitchen"]["daily_capacity"] == 50
+    assert client.patch(f"/api/admin/menu/{biryani}/capacity", json={"stations": 0}, headers=ADMIN).status_code == 422
