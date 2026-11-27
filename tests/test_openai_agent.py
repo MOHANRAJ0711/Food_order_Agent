@@ -81,7 +81,7 @@ def test_failure_before_tools_is_an_error_after_tools_a_real_answer(sid):
 def test_language_note_and_end_call(sid):
     model = Script(_msg(calls=[_call("end_call", {}, "e")]), _msg("நன்றி! மீண்டும் அழையுங்கள்."))
     reply = OpenAICompatAgent(completion=model, store=HistoryStore()).chat(sid, "sari bye", language="ta-IN")
-    assert reply.end_call and "Reply ONLY in Tamil" in model.requests[0][0]["content"]
+    assert reply.end_call and "ONLY in Tamil script" in model.requests[0][0]["content"]
 
 
 def test_ignored_background_talk(sid):
@@ -304,3 +304,103 @@ def test_callers_number_beats_the_models(sid):
         db.commit()
         ex = ToolExecutor(db, s, caller_said=["do chicken biryani chahiye"])
         assert ex.execute("add_to_cart", {"food_name": "Chicken Biryani", "quantity": 1})["quantity_in_cart"] == 2
+
+
+def test_simple_cart_turn_needs_one_request(sid, monkeypatch):
+    import dataclasses
+
+    from app.agent import openai_agent
+
+    settings = dataclasses.replace(openai_agent.get_settings(), prompt_profile="lite")
+    monkeypatch.setattr(openai_agent, "get_settings", lambda: settings)
+    model = Script(_msg(calls=[_call("add_to_cart", {"food_name": "Chicken Biryani", "quantity": 2}, "c")]))
+    reply = openai_agent.OpenAICompatAgent(completion=model, store=HistoryStore()).chat(
+        sid, "rendu chicken biryani venum", language="ta-IN")
+    assert len(model.requests) == 1  # no second request to phrase the answer
+    assert "2 Chicken Biryani" in reply.reply and "டெலிவரியா டேக்அவேயா" in reply.reply
+
+
+def test_lite_request_stays_small(sid):
+    import json as _json
+
+    from app.agent.gemini_agent import language_note
+    from app.agent.openai_agent import LITE_TOOLS
+    from app.agent.prompts import build_system_prompt
+
+    with SessionLocal() as db:
+        s = session_service.get_or_create_session(db, sid)
+        db.commit()
+        size = len(build_system_prompt(db, s, lite=True)) + len(_json.dumps(LITE_TOOLS))
+    size += len(language_note("rendu chicken biryani venum", "ta-IN"))
+    assert size / 4 < 1800, size / 4  # was ~2700 before trimming
+
+
+def test_slim_tool_results():
+    from app.agent.openai_agent import _slim
+
+    r = _slim({"ok": True, "cart": {"items": [1]}, "cart_now": "two", "note": None, "subtotal": 560.0, "x": []})
+    assert r == {"ok": True, "cart_now": "two", "subtotal": 560}
+
+
+# ------------------------------------------------------------------ history compaction
+def _turn(i, with_tools=True):
+    msgs = [{"role": "user", "content": f"caller line {i} " + "x" * 40}]
+    if with_tools:
+        msgs += [{"role": "assistant", "content": None,
+                  "tool_calls": [{"id": f"t{i}", "type": "function",
+                                  "function": {"name": "add_to_cart", "arguments": '{"food_name": "Sprite"}'}}]},
+                 {"role": "tool", "tool_call_id": f"t{i}", "content": '{"ok": true, "cart_now": "' + "y" * 200 + '"}'}]
+    msgs.append({"role": "assistant", "content": f"answer {i}"})
+    return msgs
+
+
+def test_compaction_collapses_old_turns_and_keeps_recent_ones_whole():
+    from app.agent.history import compact_history
+
+    history = [m for i in range(4) for m in _turn(i)]
+    out = compact_history(history, token_budget=10_000, full_turns=2)
+    tools = [m for m in out if m["role"] == "tool"]
+    assert [m["tool_call_id"] for m in tools] == ["t2", "t3"]  # only the last two turns keep tool details
+    assert {"role": "assistant", "content": "answer 0"} in out and out[0]["content"].startswith("caller line 0")
+
+
+def test_compaction_respects_budget_and_summarises_what_it_drops():
+    from app.agent.history import SUMMARY_PREFIX, compact_history, estimate_tokens
+
+    history = [m for i in range(12) for m in _turn(i)]
+    out = compact_history(history, token_budget=250, full_turns=2)
+    assert estimate_tokens(out[1:]) <= 250 or len([m for m in out if m["role"] == "user"]) == 1
+    assert out[0]["role"] == "system" and out[0]["content"].startswith(SUMMARY_PREFIX)
+    assert "caller line" in out[0]["content"] and out[0]["content"].count(" · ") <= 3  # rolling, at most 4 lines
+    # every tool result still has its tool call (providers reject orphans)
+    call_ids = {c["id"] for m in out for c in m.get("tool_calls") or []}
+    assert all(m["tool_call_id"] in call_ids for m in out if m["role"] == "tool")
+    assert out[1]["role"] == "user"  # the kept part starts at a caller message
+
+
+def test_summary_rolls_forward_across_turns():
+    from app.agent.history import compact_history
+
+    history = []
+    for i in range(10):
+        history = compact_history(history + _turn(i, with_tools=False), token_budget=60, full_turns=1)
+    summary = history[0]["content"]
+    assert "caller line 7" in summary and "caller line 2" not in summary  # newest dropped lines kept, oldest roll off
+    assert history[-1]["content"] == "answer 9"
+
+
+def test_agent_sends_compacted_history(sid, monkeypatch):
+    import dataclasses
+
+    from app.agent import openai_agent
+
+    settings = dataclasses.replace(openai_agent.get_settings(), prompt_profile="lite", history_token_budget=120)
+    monkeypatch.setattr(openai_agent, "get_settings", lambda: settings)
+    store = HistoryStore()
+    model = Script(*[_msg(f"reply {i} " + "z" * 120) for i in range(8)])
+    agent = openai_agent.OpenAICompatAgent(completion=model, store=store)
+    for i in range(8):
+        agent.chat(sid, f"message number {i}")
+    sent = model.requests[-1]
+    assert any(m["role"] == "system" and "EARLIER IN THIS CALL" in m["content"] for m in sent[1:])
+    assert len(sent) < 10  # not the whole call

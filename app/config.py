@@ -105,6 +105,10 @@ class Settings:
     )
     agent_max_tool_rounds: int = field(default_factory=lambda: int(_env("AGENT_MAX_TOOL_ROUNDS", "8")))
     agent_history_limit: int = field(default_factory=lambda: int(_env("AGENT_HISTORY_LIMIT", "40")))
+    # Conversation history sent to OpenAI-compatible models: newest turns in full, older ones collapsed, oldest
+    # summarised, within this many (estimated) tokens. Lower = cheaper; the live STATE always carries the facts.
+    history_token_budget: int = field(default_factory=lambda: int(_env("HISTORY_TOKEN_BUDGET", "0")) or 0)
+    history_full_turns: int = field(default_factory=lambda: int(_env("HISTORY_FULL_TURNS", "2")))
 
     # --- Business rules (never decided by the LLM) -----------------------
     restaurant_name: str = field(default_factory=lambda: _env("RESTAURANT_NAME", "Spice Route Kitchen"))

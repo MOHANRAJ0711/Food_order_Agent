@@ -74,9 +74,7 @@ def language_note(message: str, preferred: str | None = None) -> str:
 # Models copy examples far better than they follow "write in Tamil script": show them how a Salem receptionist
 # sounds, in Tamil script, with the respectful forms.
 SCRIPT_EXAMPLES = {
-    "Tamil": ('Examples of how you sound: "சரி சார், டெலிவரியா டேக்அவேயா?" / "ரெண்டு சிக்கன் பிரியாணி, 560 ரூபாய். '
-              'வேற ஏதாவது வேணுமா சார்?" / "உங்க வீட்டு நம்பர், தெரு பேர் சொல்லுங்க." Always நீங்க / உங்களுக்கு / '
-              'சொல்லுங்க - never நீ / உனக்கு / சொல்லு.'),
+    "Tamil": 'Like: "சரி சார், டெலிவரியா டேக்அவேயா?" / "ரெண்டு சிக்கன் பிரியாணி, 560 ரூபாய். வேற ஏதாவது வேணுமா சார்?"',
     "Hindi": 'Examples: "जी सर, डिलीवरी या टेकअवे?" / "दो चिकन बिरयानी, 560 रुपये। और कुछ चाहिए?" Always आप, never तुम.',
 }
 
@@ -84,14 +82,12 @@ SCRIPT_EXAMPLES = {
 def _language_line(message: str, preferred: str | None = None) -> str:
     for language, pattern in SCRIPTS.items():
         if pattern.search(message or ""):
-            return (f"\n\nLANGUAGE: The customer just wrote in {language}. Reply ONLY in {language} script - a "
-                    f"{language} voice reads your words aloud, and English letters would be read wrongly. Keep dish "
+            return (f"\n\nLANGUAGE: reply ONLY in {language} script (a {language} voice reads it aloud); dish "
                     "names in English. " + SCRIPT_EXAMPLES.get(language, ""))
     chosen = language_name(preferred)
     if chosen and chosen != "English":
-        return (f"\n\nLANGUAGE: The customer chose {chosen}. Reply ONLY in {chosen} script (even if their words "
-                f"came through in English letters) - a {chosen} voice reads your words aloud, and English letters "
-                "would be read wrongly. Keep dish names in English. " + SCRIPT_EXAMPLES.get(chosen, ""))
+        return (f"\n\nLANGUAGE: reply ONLY in {chosen} script (a {chosen} voice reads it aloud); dish names in "
+                "English. " + SCRIPT_EXAMPLES.get(chosen, ""))
     return ""
 
 
@@ -130,6 +126,7 @@ PHRASES = {
         "cart_empty": "Okay, nothing in your order now.",
         "placed": "Done sir, your order is placed. Your order number is {order_id}. Thank you for ordering with us!",
         "anything_else": "Anything else, sir?",
+        "q_type": "Is it for delivery or takeaway, sir?",
         "unclear": "Sorry sir, the line wasn't clear. Could you say that once more?",
     },
     "ta": {
@@ -164,6 +161,7 @@ PHRASES = {
         "cart_empty": "சரி சார், இப்போ ஆர்டர்ல எதுவும் இல்ல.",
         "placed": "சரி சார், உங்க ஆர்டர் போட்டாச்சு. ஆர்டர் நம்பர் {order_id}. ரொம்ப நன்றி!",
         "anything_else": "வேற ஏதாவது வேணுமா சார்?",
+        "q_type": "டெலிவரியா டேக்அவேயா சார்?",
         "unclear": "மன்னிக்கணும் சார், லைன் சரியா கேக்கல. இன்னொரு தடவை சொல்லுங்க?",
     },
 }
@@ -324,6 +322,19 @@ class FoodOrderAgent:
                     awaiting_confirmation=pending,
                     end_call=executor.end_call,
                 )
+
+    @staticmethod
+    def _cart_turn_reply(db, session, executor: ToolExecutor, language: str | None = None) -> str:
+        """Backend reply for a plain "add / change dishes" turn: the cart said back, then the next step."""
+        t = lambda key, **v: _phrase(language, key, **v)  # noqa: E731
+        cart = cart_service.view_cart(db, session)
+        if cart["is_empty"]:
+            return f"{t('cart_empty')} {t('anything_else')}"
+        items = ", ".join(f"{i['quantity']} {i['food_name']}" + (f" ({i['note']})" if i.get("note") else "")
+                          for i in cart["items"])
+        nxt = t("q_type") if not session.fulfilment and not session.branch_id else t("anything_else")
+        subtotal = f"{cart['subtotal']:g}"
+        return f"{t('cart', items=items, subtotal=subtotal)} {nxt}"
 
     @staticmethod
     def _fallback_after_tools(db, session, executor: ToolExecutor, language: str | None = None) -> str:

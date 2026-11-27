@@ -378,8 +378,8 @@ def test_chosen_language_reaches_agent_and_transcriber():
     from app.agent.gemini_agent import language_note
     from app.voice.stt import build_transcribe_prompt
 
-    assert "Reply ONLY in Tamil" in language_note("rendu chicken biryani venum", "ta-IN")
-    assert "Reply ONLY in Hindi" in language_note("do biryani chahiye", "hi-IN")
+    assert "ONLY in Tamil script" in language_note("rendu chicken biryani venum", "ta-IN")
+    assert "ONLY in Hindi script" in language_note("do biryani chahiye", "hi-IN")
     assert language_note("two biryani", "en-IN") == ""
     assert "Tamil" in language_note("ok", None) or language_note("ok", None) == ""
     assert "Tamil script" in build_transcribe_prompt(["Veg Biryani"], ["Velachery"], "ta-IN")

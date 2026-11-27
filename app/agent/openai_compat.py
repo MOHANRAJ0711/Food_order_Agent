@@ -107,8 +107,8 @@ def chat_completion(messages: list[dict], tools: list[dict] | None = None, tempe
                     all_limited = False
                 if exc.code not in TRY_NEXT_MODEL:
                     raise _friendly(exc) from exc
-        if not all_limited or round_no:
-            break
+        if not all_limited or round_no or "per day" in (last.detail or ""):
+            break  # a daily limit won't clear in seconds: answer now instead of making the caller wait
         wait = min(float(last.retry_after or 6), 10)
         log.info("All models rate limited; waiting %.1fs", wait)
         time.sleep(wait)
